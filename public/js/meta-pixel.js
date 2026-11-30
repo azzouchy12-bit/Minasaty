@@ -1,13 +1,13 @@
 /**
  * Meta Pixel Integration for Minasaty (أكاديمية التفوق)
- * Pixel ID: 1012712520447774
+ * Pixel ID: 1083401864702997
  * Funnel Events:
  * 1. PageView: يُسجل مرة واحدة فقط عند زيارة الواجهة الرئيسية (index.html) ولا يتكرر عند التنقل.
  * 2. CompleteRegistration / Purchase: للمسجل الذي تم تفعيل حسابه فقط.
  * 3. ActiveSubscriber20Days: للمشترك الذي تم تفعيل حسابه ومضى عليه أكثر من 20 يوماً.
  */
 (function () {
-  const PIXEL_ID = "1012712520447774";
+  const PIXEL_ID = "1083401864702997";
 
   if (!window.fbq) {
     !function(f,b,e,v,n,t,s)
