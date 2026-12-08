@@ -145,6 +145,8 @@ app.use(
           "https://recaptcha.google.com",
           "https://www.recaptcha.net",
         ],
+        // Meta Pixel fbevents.js submits hidden form beacons to facebook.com/tr/.
+        "form-action": ["'self'", "https://www.facebook.com"],
         "object-src": ["'none'"],
       },
     },
