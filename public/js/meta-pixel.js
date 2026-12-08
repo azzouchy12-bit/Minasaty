@@ -71,34 +71,85 @@
            (student.subscriptionEndDate && new Date(student.subscriptionEndDate) > new Date());
   }
 
-  // 2. الحدث الثاني: المسجل (يعني الذي تم تفعيل حسابه فقط)
+  // التحقق من الدفع الفعلي قبل إطلاق حدث Purchase
+  function isStudentAccountPaid(student) {
+    if (!student) return false;
+    const stage = String(student.paymentStage || "").trim().toUpperCase();
+    return stage === "PAID" || student.paymentStatus === true;
+  }
+
+  // استخراج قيمة الاشتراك الفعلية بالاعتماد على amountDue أو المواد المفعلة
+  function resolvePurchaseValue(student) {
+    if (!student) return 2000;
+    const directAmount = Number(student.amount ?? student.amountDue);
+    if (Number.isFinite(directAmount) && directAmount > 0) {
+      return Math.round(directAmount);
+    }
+    const hasMath = Boolean(student.mathEnrollment);
+    const hasPhysics = Boolean(student.physicsEnrollment);
+    if (hasMath && hasPhysics) return 4000;
+    if (hasMath || hasPhysics) return 2000;
+    return 2000;
+  }
+
+  function hasTrackedStorageFlag(key) {
+    try {
+      if (typeof localStorage !== "undefined" && localStorage.getItem(key) === "true") {
+        return true;
+      }
+    } catch (_) {}
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage.getItem(key) === "true") {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function setTrackedStorageFlag(key) {
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem(key, "true");
+    } catch (_) {}
+    try {
+      if (typeof sessionStorage !== "undefined") sessionStorage.setItem(key, "true");
+    } catch (_) {}
+  }
+
+  // 2. الحدث الثاني: المسجل المفعل + حدث الشراء بقيمة الاشتراك الفعلية
   window.trackMetaActivatedStudent = function (student) {
     try {
       if (typeof window.fbq !== 'function' || !student) return;
-      if (!isStudentAccountActivated(student)) return; // شرط أساسي: حسابه مفعل
+      if (!isStudentAccountActivated(student)) return;
 
       const studentId = student.id || student.studentId || student._id || 'unknown';
-      const cacheKey = "meta_activated_tracked_" + studentId;
-      if (sessionStorage.getItem(cacheKey) === "true") return;
+      const cycleKey = String(student.subscriptionStartDate || student.subscriptionEndDate || 'base');
+      const regCacheKey = "meta_activated_reg_" + studentId + "_" + cycleKey;
 
-      const actEventId = "act_" + studentId + "_" + Date.now();
+      if (!hasTrackedStorageFlag(regCacheKey)) {
+        const regEventId = "reg_act_" + studentId + "_" + Date.now();
+        window.fbq('track', 'CompleteRegistration', {
+          content_name: student.studentName || 'تلميذ مفعل',
+          content_category: student.level || 'عام',
+          status: 'activated'
+        }, { eventID: regEventId });
+        setTrackedStorageFlag(regCacheKey);
+      }
 
-      // إرسال حدث إكمال التسجيل المفعل (CompleteRegistration)
-      window.fbq('track', 'CompleteRegistration', {
-        content_name: student.studentName || 'تلميذ مفعل',
-        content_category: student.level || 'عام',
-        status: 'activated'
-      }, { eventID: "reg_" + actEventId });
+      if (!isStudentAccountPaid(student)) return;
 
-      // إرسال حدث الاشتراك/الشراء (Purchase)
+      const purchaseValue = resolvePurchaseValue(student);
+      const purchaseCacheKey = "meta_paid_purchase_" + studentId + "_" + cycleKey + "_" + purchaseValue;
+      if (hasTrackedStorageFlag(purchaseCacheKey)) return;
+
+      const purchaseEventId = "pur_act_" + studentId + "_" + purchaseValue + "_" + Date.now();
       window.fbq('track', 'Purchase', {
         content_name: 'اشتراك أكاديمية التفوق',
         content_category: student.level || 'اشتراك',
-        value: Number(student.amount || 2500),
+        value: purchaseValue,
         currency: 'DZD'
-      }, { eventID: "pur_" + actEventId });
+      }, { eventID: purchaseEventId });
 
-      try { sessionStorage.setItem(cacheKey, "true"); } catch (_) {}
+      setTrackedStorageFlag(purchaseCacheKey);
     } catch (err) {
       console.warn('[MetaPixel] trackMetaActivatedStudent error:', err);
     }
@@ -125,8 +176,9 @@
 
       if (diffDays >= 20) {
         const studentId = student.id || student.studentId || student._id || 'unknown';
-        const cacheKey = "meta_active_20d_" + studentId;
-        if (sessionStorage.getItem(cacheKey) === "true") return;
+        const cycleKey = String(student.subscriptionStartDate || student.subscriptionEndDate || 'base');
+        const cacheKey = "meta_active_20d_" + studentId + "_" + cycleKey;
+        if (hasTrackedStorageFlag(cacheKey)) return;
 
         const eventId = "act20d_" + studentId + "_" + Date.now();
         window.fbq('trackCustom', 'ActiveSubscriber20Days', {
@@ -135,7 +187,7 @@
           status: 'loyal_active_subscriber'
         }, { eventID: eventId });
 
-        try { sessionStorage.setItem(cacheKey, "true"); } catch (_) {}
+        setTrackedStorageFlag(cacheKey);
       }
     } catch (err) {
       console.warn('[MetaPixel] checkAndTrackMetaActive20Days error:', err);
