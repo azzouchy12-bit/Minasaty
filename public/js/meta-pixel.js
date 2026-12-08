@@ -3,8 +3,9 @@
  * Pixel ID: 1083401864702997
  * Funnel Events:
  * 1. PageView: يُسجل مرة واحدة فقط عند زيارة الواجهة الرئيسية (index.html) ولا يتكرر عند التنقل.
- * 2. CompleteRegistration / Purchase: للمسجل الذي تم تفعيل حسابه فقط.
- * 3. ActiveSubscriber20Days: للمشترك الذي تم تفعيل حسابه ومضى عليه أكثر من 20 يوماً.
+ * 2. Lead: عند إتمام إنشاء حساب جديد في register.html (trackMetaRegistration).
+ * 3. CompleteRegistration / Purchase: للمسجل الذي تم تفعيل حسابه فقط.
+ * 4. ActiveSubscriber20Days: للمشترك الذي تم تفعيل حسابه ومضى عليه أكثر من 20 يوماً.
  */
 (function () {
   const PIXEL_ID = "1083401864702997";
@@ -39,6 +40,22 @@
   } catch (err) {
     console.warn('[MetaPixel] PageView error:', err);
   }
+
+  // 1b. الحدث عند إنشاء حساب جديد في register.html (Lead)
+  window.trackMetaRegistration = function (student) {
+    try {
+      if (typeof window.fbq !== 'function' || !student) return;
+      const level = String(student.level || 'عام').trim();
+      const leadEventId = "lead_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9);
+      window.fbq('track', 'Lead', {
+        content_name: 'تسجيل حساب جديد - أكاديمية التفوق',
+        content_category: level,
+        status: 'registered'
+      }, { eventID: leadEventId });
+    } catch (err) {
+      console.warn('[MetaPixel] trackMetaRegistration error:', err);
+    }
+  };
 
   // دالة مساعدة للتحقق مما إذا كان حساب التلميذ مفعلاً
   function isStudentAccountActivated(student) {
