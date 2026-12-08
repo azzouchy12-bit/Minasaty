@@ -67,6 +67,22 @@ async function requireParentMessengerLink(req, res, next) {
 
 const parentCredentialStatusCache = new Map();
 const CREDENTIAL_CACHE_TTL_MS = 60_000;
+const CREDENTIAL_CACHE_MAX_ENTRIES = 2000;
+
+function pruneParentCredentialStatusCache(now = Date.now()) {
+  for (const [phone, entry] of parentCredentialStatusCache.entries()) {
+    if (!entry || now - entry.cachedAt >= CREDENTIAL_CACHE_TTL_MS) {
+      parentCredentialStatusCache.delete(phone);
+    }
+  }
+  while (parentCredentialStatusCache.size > CREDENTIAL_CACHE_MAX_ENTRIES) {
+    const oldestKey = parentCredentialStatusCache.keys().next().value;
+    if (!oldestKey) break;
+    parentCredentialStatusCache.delete(oldestKey);
+  }
+}
+
+setInterval(() => pruneParentCredentialStatusCache(), 5 * 60 * 1000).unref();
 
 async function requireParentPinChangeComplete(req, res, next) {
   if (req.user?.role !== "parent") return next();
@@ -92,6 +108,9 @@ async function requireParentPinChangeComplete(req, res, next) {
     });
 
     if (credential?.mustChangePin) {
+      if (parentCredentialStatusCache.size >= CREDENTIAL_CACHE_MAX_ENTRIES) {
+        pruneParentCredentialStatusCache(now);
+      }
       parentCredentialStatusCache.set(phone, { mustChangePin: true, cachedAt: now });
       if (credential.temporaryPinExpiresAt && credential.temporaryPinExpiresAt <= new Date()) {
         return res.status(401).json({
@@ -107,6 +126,9 @@ async function requireParentPinChangeComplete(req, res, next) {
       });
     }
 
+    if (parentCredentialStatusCache.size >= CREDENTIAL_CACHE_MAX_ENTRIES) {
+      pruneParentCredentialStatusCache(now);
+    }
     parentCredentialStatusCache.set(phone, { mustChangePin: false, cachedAt: now });
     return next();
   } catch (error) {

@@ -17,7 +17,8 @@ RUN npx prisma generate
 ENV PORT=3000
 ENV NODE_ENV=production
 ENV UPLOAD_DIR="/data/uploads"
+ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "npx prisma db push --accept-data-loss --skip-generate && node --max-old-space-size=512 scripts/seed-class-registry.js && node --max-old-space-size=512 server.js"]
+CMD ["sh", "-c", "npx prisma db push --accept-data-loss --skip-generate && node --max-old-space-size=384 scripts/seed-class-registry.js && node --max-old-space-size=384 server.js"]

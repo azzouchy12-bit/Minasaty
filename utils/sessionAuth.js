@@ -103,6 +103,22 @@ async function issueSession(payload, req) {
 
 const sessionVerificationCache = new Map();
 const SESSION_CACHE_TTL_MS = 20_000;
+const SESSION_CACHE_MAX_ENTRIES = 2000;
+
+function pruneSessionVerificationCache(now = Date.now()) {
+  for (const [tokenId, entry] of sessionVerificationCache.entries()) {
+    if (!entry || now - entry.cachedAt >= SESSION_CACHE_TTL_MS) {
+      sessionVerificationCache.delete(tokenId);
+    }
+  }
+  while (sessionVerificationCache.size > SESSION_CACHE_MAX_ENTRIES) {
+    const oldestKey = sessionVerificationCache.keys().next().value;
+    if (!oldestKey) break;
+    sessionVerificationCache.delete(oldestKey);
+  }
+}
+
+setInterval(() => pruneSessionVerificationCache(), 5 * 60 * 1000).unref();
 
 function invalidateSessionCache(tokenId) {
   if (tokenId) {
@@ -136,6 +152,9 @@ async function verifySessionToken(token) {
     throw new Error("SESSION_REVOKED");
   }
 
+  if (sessionVerificationCache.size >= SESSION_CACHE_MAX_ENTRIES) {
+    pruneSessionVerificationCache(now);
+  }
   sessionVerificationCache.set(decoded.sessionId, { cachedAt: now });
 
   if (session.lastSeenAt.getTime() < now - 5 * 60 * 1000) {

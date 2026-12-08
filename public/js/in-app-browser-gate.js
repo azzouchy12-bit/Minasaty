@@ -131,8 +131,12 @@
       // تشغيل الفحص فوراً عند فتح الصفحة
       setTimeout(checkUpdate, 350);
 
-      // فحص دوري مستمر كل 30 ثانية لتطبيق أي تحديث ينشره السيرفر فورا
-      setInterval(checkUpdate, 30000);
+      // فحص دوري مخفف كل 5 دقائق (عند ظهور الصفحة فقط) لتقليل الضغط على الخادم
+      setInterval(() => {
+        if (!document.hidden) {
+          void checkUpdate();
+        }
+      }, 300000);
 
       // فحص فوري عند عودة المستخدم لواجهة التطبيق
       document.addEventListener("visibilitychange", () => {

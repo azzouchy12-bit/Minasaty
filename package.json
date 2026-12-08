@@ -6,7 +6,7 @@
   "main": "server.js",
   "type": "commonjs",
   "scripts": {
-    "start": "npx prisma db push --skip-generate --accept-data-loss && node scripts/migrate-referral-commission-level.js && node scripts/seed-class-registry.js && node server.js",
+    "start": "npx prisma db push --skip-generate --accept-data-loss && node scripts/migrate-referral-commission-level.js && node scripts/seed-class-registry.js && node --max-old-space-size=384 server.js",
     "dev": "nodemon server.js",
     "postinstall": "prisma generate",
     "db:push": "prisma db push",

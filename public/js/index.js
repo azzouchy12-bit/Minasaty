@@ -82,5 +82,9 @@
   });
 
   void refreshPublicClassStatus();
-  window.setInterval(refreshPublicClassStatus, 15000);
+  window.setInterval(() => {
+    if (!document.hidden) {
+      void refreshPublicClassStatus();
+    }
+  }, 60000);
 })();

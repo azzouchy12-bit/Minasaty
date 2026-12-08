@@ -1,7 +1,16 @@
 const prisma = require("../lib/prisma");
 const { sendEmail } = require("../services/emailService");
+const { SITE_VISIT_EVENT, SITE_VISIT_BASELINE_EVENT } = require("../controllers/siteAnalyticsController");
 
 let lastWeeklyReportKey = "";
+
+const ACTIVE_STUDENT_WHERE = {
+  OR: [
+    { paymentStatus: true },
+    { paymentStage: { in: ["PAID", "PROMISED"] } },
+    { liveAccessEnabled: true },
+  ],
+};
 
 async function sendOptionalPush(role, recipientId, payload) {
   try {
@@ -29,7 +38,13 @@ async function sendClassReminders(now = new Date()) {
     const to = new Date(now.getTime() + reminderWindow.toMinutes * 60 * 1000);
     const classes = await prisma.scheduledClass.findMany({ where: { scheduledAt: { gte: from, lte: to } }, take: 100 });
     for (const scheduledClass of classes) {
-      const students = await prisma.student.findMany({ where: { level: scheduledClass.level }, select: { id: true, parentPhone: true, studentName: true } });
+      const isFreeClass = String(scheduledClass.subject || "").toUpperCase() === "FREE";
+      const students = await prisma.student.findMany({
+        where: isFreeClass
+          ? { level: scheduledClass.level }
+          : { level: scheduledClass.level, ...ACTIVE_STUDENT_WHERE },
+        select: { id: true, parentPhone: true, studentName: true },
+      });
       if (!students.length) continue;
       const classTime = new Date(scheduledClass.scheduledAt).toLocaleString("ar-DZ", { dateStyle: "medium", timeStyle: "short" });
       const reminderBody = `تبدأ حصة ${scheduledClass.subject} خلال ${reminderWindow.label}.`;
@@ -89,7 +104,18 @@ async function sendWeeklyReports(now = new Date()) {
   if (key === lastWeeklyReportKey || now.getUTCDay() !== 0 || now.getUTCHours() !== 18) return;
   lastWeeklyReportKey = key;
   const since = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-  const students = await prisma.student.findMany({ select: { id: true, parentPhone: true, studentName: true } });
+  const students = await prisma.student.findMany({
+    where: {
+      OR: [
+        ...ACTIVE_STUDENT_WHERE.OR,
+        { attendances: { some: { joinedAt: { gte: since } } } },
+        { grades: { some: { gradedAt: { gte: since } } } },
+        { assignmentSubmissions: { some: { submittedAt: { gte: since } } } },
+        { lessonProgress: { some: { updatedAt: { gte: since } } } },
+      ],
+    },
+    select: { id: true, parentPhone: true, studentName: true },
+  });
   for (const student of students) {
     const [attendance, grades, submissions, completed] = await Promise.all([
       prisma.attendance.count({ where: { studentId: student.id, joinedAt: { gte: since } } }),
@@ -114,7 +140,72 @@ async function sendWeeklyReports(now = new Date()) {
 }
 
 async function cleanExpiredSessions() {
-  await prisma.session.deleteMany({ where: { expiresAt: { lt: new Date() } } });
+  const now = new Date();
+  const revokedCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  await prisma.session.deleteMany({
+    where: {
+      OR: [
+        { expiresAt: { lt: now } },
+        { revokedAt: { lt: revokedCutoff } },
+      ],
+    },
+  });
+}
+
+async function pruneStaleRecords(now = new Date()) {
+  const notificationCutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+  const auditCutoff = new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000);
+  const visitCutoff = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+
+  await prisma.notification.deleteMany({
+    where: { createdAt: { lt: notificationCutoff } },
+  });
+  await prisma.auditLog.deleteMany({
+    where: { createdAt: { lt: auditCutoff } },
+  });
+
+  const staleVisitCount = await prisma.analyticsEvent.count({
+    where: { eventType: SITE_VISIT_EVENT, createdAt: { lt: visitCutoff } },
+  });
+  if (staleVisitCount > 0) {
+    await prisma.$transaction(async (tx) => {
+      const existingBaselines = await tx.analyticsEvent.findMany({
+        where: { eventType: SITE_VISIT_BASELINE_EVENT },
+        select: { id: true, valueJson: true },
+      });
+      const existingCount = existingBaselines.reduce((sum, row) => {
+        try {
+          const n = Number(JSON.parse(row.valueJson || "{}")?.count || 0);
+          return sum + (Number.isFinite(n) && n > 0 ? n : 0);
+        } catch {
+          return sum;
+        }
+      }, 0);
+      const deleted = await tx.analyticsEvent.deleteMany({
+        where: { eventType: SITE_VISIT_EVENT, createdAt: { lt: visitCutoff } },
+      });
+      if (deleted.count > 0) {
+        if (existingBaselines.length > 0) {
+          await tx.analyticsEvent.update({
+            where: { id: existingBaselines[0].id },
+            data: { valueJson: JSON.stringify({ count: existingCount + deleted.count }) },
+          });
+          if (existingBaselines.length > 1) {
+            await tx.analyticsEvent.deleteMany({
+              where: { id: { in: existingBaselines.slice(1).map((b) => b.id) } },
+            });
+          }
+        } else {
+          await tx.analyticsEvent.create({
+            data: {
+              eventType: SITE_VISIT_BASELINE_EVENT,
+              valueJson: JSON.stringify({ count: deleted.count }),
+            },
+          });
+        }
+      }
+    });
+  }
 }
 
 async function processTeacherAnnouncements() {
@@ -164,6 +255,10 @@ function startBackgroundJobs() {
       if (tickCount % 2 === 0) {
         await processTeacherAnnouncements().catch((err) => console.warn("Background announcements failed:", err.message));
       }
+      // Prune old notifications, audit logs, and compacted visit rows shortly after boot and every 6 hours
+      if (tickCount === 2 || tickCount % 360 === 0) {
+        await pruneStaleRecords().catch((err) => console.warn("Background record pruning failed:", err.message));
+      }
     } catch (error) {
       console.warn("Background job cycle caught error:", error.message);
     } finally {
@@ -185,4 +280,4 @@ function startBackgroundJobs() {
   };
 }
 
-module.exports = { sendClassReminders, sendWeeklyReports, cleanExpiredSessions, reconcileSofizPayPayments, processTeacherAnnouncements, startBackgroundJobs };
+module.exports = { sendClassReminders, sendWeeklyReports, cleanExpiredSessions, pruneStaleRecords, reconcileSofizPayPayments, processTeacherAnnouncements, startBackgroundJobs };

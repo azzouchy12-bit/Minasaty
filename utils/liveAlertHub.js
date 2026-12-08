@@ -298,6 +298,11 @@ function registerSseClient(req, res) {
 
   // Heartbeat every 20 seconds to keep connection alive through proxies
   const heartbeat = setInterval(() => {
+    if (res.writableEnded || res.destroyed) {
+      clearInterval(heartbeat);
+      sseClients.delete(clientId);
+      return;
+    }
     try {
       client.lastPing = Date.now();
       res.write(`:ping ${Date.now()}\n\n`);
@@ -306,6 +311,7 @@ function registerSseClient(req, res) {
       sseClients.delete(clientId);
     }
   }, 20000);
+  if (typeof heartbeat.unref === "function") heartbeat.unref();
 
   req.on("close", () => {
     clearInterval(heartbeat);

@@ -194,7 +194,7 @@
   };
 
   const isLivePage = /-(live|public)\.html/i.test(window.location.pathname);
-  const sessionCheckIntervalMs = isLivePage ? 120_000 : 60_000;
+  const sessionCheckIntervalMs = isLivePage ? 300_000 : 180_000;
   let sessionRedirecting = false;
 
   function clearLocalAuthState() {
@@ -257,6 +257,10 @@
 
   if (sessionStorage.getItem("teacherToken") || sessionStorage.getItem("parentToken")) {
     window.setTimeout(checkActiveSession, isLivePage ? 10_000 : 1500);
-    window.setInterval(checkActiveSession, sessionCheckIntervalMs);
+    window.setInterval(() => {
+      if (!document.hidden) {
+        void checkActiveSession();
+      }
+    }, sessionCheckIntervalMs);
   }
 })();

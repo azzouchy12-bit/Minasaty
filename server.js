@@ -202,8 +202,15 @@ app.use(requestMetrics);
 app.use(liveDiagnostics.requestDiagnostics);
 
 // Never log request bodies: registration and payment payloads contain secrets and identity data.
+// Skip noisy high-frequency health/polling routes to avoid log and string allocation churn.
 app.use((req, _res, next) => {
-  console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
+  if (
+    req.path !== "/api/native-alerts/check" &&
+    req.path !== "/api/platform-version" &&
+    req.path !== "/api/health"
+  ) {
+    console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
+  }
   next();
 });
 
@@ -1031,6 +1038,12 @@ if (typeof webrtcRoutes?.setClassroomAuthorizer === "function") {
 }
 
 function clearClassroomChatHistory(level) {
+  const existing = classroomChatHistoryByLevel.get(level);
+  if (Array.isArray(existing)) {
+    for (const entry of existing) {
+      if (entry?.id) chatReactionsByMessage.delete(entry.id);
+    }
+  }
   classroomChatHistoryByLevel.delete(level);
 }
 
@@ -1047,7 +1060,14 @@ function appendClassroomChatMessage(level, entry) {
   }
   history.push({ ...entry, sentAt: Date.now() });
   if (history.length > MAX_CLASSROOM_CHAT_HISTORY) {
-    history.splice(0, history.length - MAX_CLASSROOM_CHAT_HISTORY);
+    const removed = history.splice(0, history.length - MAX_CLASSROOM_CHAT_HISTORY);
+    for (const oldEntry of removed) {
+      if (oldEntry?.id) chatReactionsByMessage.delete(oldEntry.id);
+    }
+  }
+  if (chatReactionsByMessage.size > 2000) {
+    const oldestKey = chatReactionsByMessage.keys().next().value;
+    if (oldestKey) chatReactionsByMessage.delete(oldestKey);
   }
   classroomChatHistoryByLevel.set(level, history);
 }
@@ -4379,6 +4399,7 @@ function assertProductionConfiguration() {
 }
 
 let stopBackgroundJobs = null;
+let memoryWatchdogTimer = null;
 let redisClients = [];
 
 async function configureSocketScaling() {
@@ -4404,6 +4425,10 @@ async function configureSocketScaling() {
 async function shutdown(signal) {
   liveDiagnostics.logServer("shutdown_requested", { signal });
   console.info(`Received ${signal}; closing HTTP server and Prisma connection.`);
+  if (memoryWatchdogTimer) {
+    clearInterval(memoryWatchdogTimer);
+    memoryWatchdogTimer = null;
+  }
   stopBackgroundJobs?.();
   await Promise.allSettled(redisClients.map((client) => client.quit()));
   redisClients = [];
@@ -4429,6 +4454,27 @@ if (require.main === module) {
     assertProductionConfiguration();
     await configureSocketScaling();
     stopBackgroundJobs = startBackgroundJobs();
+    if (process.env.NODE_ENV === "production") {
+      const MEMORY_WATCHDOG_RSS_MB = Number(process.env.MEMORY_WATCHDOG_RSS_MB || 360);
+      let consecutiveHighRss = 0;
+      memoryWatchdogTimer = setInterval(() => {
+        const rssMB = Math.round(process.memoryUsage().rss / 1048576);
+        const isIdle =
+          activeTeachersByLevel.size === 0 &&
+          publicInviteRooms.size === 0 &&
+          users.size === 0;
+        if (rssMB >= MEMORY_WATCHDOG_RSS_MB && process.uptime() >= 3600 && isIdle) {
+          consecutiveHighRss += 1;
+          if (consecutiveHighRss >= 2) {
+            console.warn(`[MemoryWatchdog] RSS=${rssMB}MB >= ${MEMORY_WATCHDOG_RSS_MB}MB while idle; triggering clean restart.`);
+            void shutdown("MEMORY_WATCHDOG");
+          }
+        } else {
+          consecutiveHighRss = 0;
+        }
+      }, 2 * 60 * 1000);
+      memoryWatchdogTimer.unref();
+    }
     httpServer.listen(PORT, () => {
       console.info(`Server listening on port ${PORT}`);
       void configureTelegramWebhook()
