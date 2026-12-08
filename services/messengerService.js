@@ -2,6 +2,11 @@
 
 const crypto = require("crypto");
 const prisma = require("../lib/prisma");
+const {
+  getPublicBaseUrl,
+  buildCommentPrivateReplyText,
+  generateDarijaChatbotReply,
+} = require("./messengerBotService");
 
 const MESSENGER_REQUEST_TIMEOUT_MS = 8_000;
 const MESSENGER_LINK_TTL_MS = 10 * 60 * 1000;
@@ -451,6 +456,44 @@ async function sendMessengerMessage({ psid, text, messagingType = "UPDATE" } = {
     messaging_type: messagingType === "RESPONSE" ? "RESPONSE" : "UPDATE",
     message: { text: message },
   });
+  if (payload?.skipped) return payload;
+  return { sent: true, messageId: payload.message_id || null };
+}
+
+async function sendMessengerImage({ psid, imageUrl, messagingType = "RESPONSE" } = {}) {
+  const recipient = String(psid || "").trim();
+  const url = String(imageUrl || "").trim();
+  if (!recipient || !url) {
+    return { sent: false, skipped: true, reason: "MESSENGER_RECIPIENT_OR_IMAGE_MISSING" };
+  }
+  const payload = await messengerApi(`${getMessengerConfig().pageId}/messages`, {
+    recipient: { id: recipient },
+    messaging_type: messagingType === "RESPONSE" ? "RESPONSE" : "UPDATE",
+    message: {
+      attachment: {
+        type: "image",
+        payload: {
+          url,
+          is_reusable: true,
+        },
+      },
+    },
+  });
+  if (payload?.skipped) return payload;
+  return { sent: true, messageId: payload.message_id || null };
+}
+
+async function sendCommentPrivateReply({ commentId, text } = {}) {
+  const targetCommentId = String(commentId || "").trim();
+  const message = String(text || "").trim().slice(0, MESSENGER_MAX_TEXT_LENGTH);
+  if (!targetCommentId || !message) {
+    return { sent: false, skipped: true, reason: "MESSENGER_COMMENT_OR_TEXT_MISSING" };
+  }
+  const payload = await messengerApi(`${getMessengerConfig().pageId}/messages`, {
+    recipient: { comment_id: targetCommentId },
+    message: { text: message },
+  });
+  if (payload?.skipped) return payload;
   return { sent: true, messageId: payload.message_id || null };
 }
 
@@ -495,48 +538,132 @@ async function sendMessengerToParent(parentPhone, payload = {}) {
   }
 }
 
+async function processFeedChanges(entryPageId, changes, botEnabled) {
+  let processed = 0;
+  for (const change of changes) {
+    if (change?.field !== "feed") continue;
+    const value = change?.value || {};
+    if (value?.item !== "comment" || value?.verb !== "add") continue;
+    const commentId = String(value?.comment_id || "").trim();
+    if (!commentId) continue;
+
+    // Never send a private reply to comments made by the Page itself.
+    const commenterId = String(value?.from?.id || "").trim();
+    if (commenterId && commenterId === entryPageId) continue;
+
+    const eventKey = `comment:${commentId}`;
+    try {
+      await prisma.messengerWebhookEvent.create({
+        data: { eventKey, pageId: entryPageId, eventType: "feed_comment" },
+      });
+    } catch (error) {
+      if (error?.code === "P2002") continue;
+      throw error;
+    }
+
+    if (botEnabled) {
+      const replyText = buildCommentPrivateReplyText(value?.message || "", value?.from?.name || "");
+      await sendCommentPrivateReply({ commentId, text: replyText })
+        .catch((error) => console.warn("Messenger comment private reply failed:", error.message));
+    }
+    processed += 1;
+  }
+  return processed;
+}
+
+async function processMessagingEvents(entryPageId, messagingEvents, botEnabled) {
+  let processed = 0;
+  for (const event of messagingEvents) {
+    const senderPsid = String(event?.sender?.id || "").trim();
+    if (!senderPsid) continue;
+    // Skip echoes and messages originated by the Page itself to prevent reply loops.
+    if (senderPsid === entryPageId || event?.message?.is_echo === true) continue;
+
+    const eventType = getEventType(event);
+    const eventKey = getEventKey(entryPageId, event);
+    try {
+      await prisma.messengerWebhookEvent.create({
+        data: { eventKey, pageId: entryPageId, eventType },
+      });
+    } catch (error) {
+      if (error?.code === "P2002") continue;
+      throw error;
+    }
+
+    const rawState = extractReferralState(event);
+    const incomingText = typeof event.message?.text === "string" ? event.message.text : "";
+    const fallbackCode = !rawState ? normalizeFallbackCode(event.message?.text) : "";
+    const linkResult = rawState
+      ? await markLinkFromEvent({ pageId: entryPageId, psid: senderPsid, rawState })
+      : fallbackCode
+        ? await markLinkFromFallbackCode({ pageId: entryPageId, psid: senderPsid, code: fallbackCode })
+        : { linked: false };
+    if (!linkResult.linked) {
+      await updateLinkedInteraction(entryPageId, senderPsid);
+    }
+    if (linkResult.linked) {
+      await sendMessengerMessage({
+        psid: senderPsid,
+        messagingType: "RESPONSE",
+        text: `لقد تم تفعيل حسابك الآن.\n\nللعودة إلى منصة Minasaty اضغط هنا:\n${getPublicBaseUrl()}/`,
+      }).catch((error) => console.warn("Messenger link confirmation failed:", error.message));
+      processed += 1;
+      continue;
+    }
+
+    const hasAttachments = Array.isArray(event.message?.attachments) && event.message.attachments.length > 0;
+    const isIncomingMessage = Boolean(event.message && (incomingText.trim() || hasAttachments));
+    const isChatbotPostback = Boolean(event.postback && !rawState);
+
+    if (botEnabled && (isIncomingMessage || isChatbotPostback)) {
+      const promptText = isChatbotPostback
+        ? String(event.postback?.payload || event.postback?.title || "")
+        : (incomingText.trim() || "مرحبا");
+      const botReply = await generateDarijaChatbotReply({
+        psid: senderPsid,
+        text: promptText,
+        isPostback: isChatbotPostback,
+      }).catch((error) => {
+        console.warn("Messenger chatbot reply generation failed:", error.message);
+        return null;
+      });
+      if (botReply?.text) {
+        await sendMessengerMessage({
+          psid: senderPsid,
+          messagingType: "RESPONSE",
+          text: botReply.text,
+        }).catch((error) => console.warn("Messenger chatbot text reply failed:", error.message));
+        if (botReply.sendScheduleImage && botReply.scheduleImageUrl) {
+          await sendMessengerImage({
+            psid: senderPsid,
+            messagingType: "RESPONSE",
+            imageUrl: botReply.scheduleImageUrl,
+          }).catch((error) => console.warn("Messenger schedule image send failed:", error.message));
+        }
+      }
+    }
+    processed += 1;
+  }
+  return processed;
+}
+
 async function handleMessengerWebhook(body = {}) {
   const config = getMessengerConfig();
   if (body?.object !== "page" || !Array.isArray(body.entry)) {
     return { handled: false, reason: "NOT_PAGE_WEBHOOK" };
   }
 
+  const botEnabled = process.env.MESSENGER_CHATBOT_ENABLED !== "false";
   let processed = 0;
   for (const entry of body.entry) {
     const entryPageId = String(entry?.id || "").trim();
-    if (!entryPageId || entryPageId !== config.pageId || !Array.isArray(entry.messaging)) continue;
-    for (const event of entry.messaging) {
-      const senderPsid = String(event?.sender?.id || "").trim();
-      if (!senderPsid) continue;
-      const eventType = getEventType(event);
-      const eventKey = getEventKey(entryPageId, event);
-      try {
-        await prisma.messengerWebhookEvent.create({
-          data: { eventKey, pageId: entryPageId, eventType },
-        });
-      } catch (error) {
-        if (error?.code === "P2002") continue;
-        throw error;
-      }
+    if (!entryPageId || entryPageId !== config.pageId) continue;
 
-      const rawState = extractReferralState(event);
-      const fallbackCode = !rawState ? normalizeFallbackCode(event.message?.text) : "";
-      const linkResult = rawState
-        ? await markLinkFromEvent({ pageId: entryPageId, psid: senderPsid, rawState })
-        : fallbackCode
-          ? await markLinkFromFallbackCode({ pageId: entryPageId, psid: senderPsid, code: fallbackCode })
-          : { linked: false };
-      if (!linkResult.linked) {
-        await updateLinkedInteraction(entryPageId, senderPsid);
-      }
-      if (linkResult.linked) {
-        await sendMessengerMessage({
-          psid: senderPsid,
-          messagingType: "RESPONSE",
-          text: "لقد تم تفعيل حسابك الآن.\n\nللعودة إلى منصة Minasaty اضغط هنا:\nhttps://dr.africacold.fr/",
-        }).catch((error) => console.warn("Messenger link confirmation failed:", error.message));
-      }
-      processed += 1;
+    if (Array.isArray(entry.changes)) {
+      processed += await processFeedChanges(entryPageId, entry.changes, botEnabled);
+    }
+    if (Array.isArray(entry.messaging)) {
+      processed += await processMessagingEvents(entryPageId, entry.messaging, botEnabled);
     }
   }
   return { handled: true, processed };
@@ -556,6 +683,8 @@ module.exports = {
   verifyWebhookSignature,
   createMessengerLink,
   sendMessengerMessage,
+  sendMessengerImage,
+  sendCommentPrivateReply,
   sendMessengerToParent,
   handleMessengerWebhook,
 };
